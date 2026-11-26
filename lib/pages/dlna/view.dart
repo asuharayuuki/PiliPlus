@@ -6,9 +6,11 @@ import 'package:PiliPlus/common/widgets/loading_widget/loading_widget.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/view_sliver_safe_area.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
+import 'package:PiliPlus/utils/dlna_last_device.dart';
 import 'package:PiliPlus/utils/dlna_utils.dart';
 import 'package:PiliPlus/utils/permission_handler.dart';
 import 'package:dlna_dart/dlna.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -35,7 +37,13 @@ class _DLNAPageState extends State<DLNAPage> {
   @override
   void initState() {
     super.initState();
+    _addLastDevice();
     _onSearch(isInit: true);
+  }
+
+  void _addLastDevice() {
+    final device = DlnaLastDevice.load();
+    if (device != null) _deviceList[device.info.URLBase] = device;
   }
 
   Future<void> _onSearch({bool isInit = false}) async {
@@ -46,6 +54,7 @@ class _DLNAPageState extends State<DLNAPage> {
     if (!isInit && mounted) {
       _lastDevice = null;
       _deviceList.clear();
+      _addLastDevice();
       setState(() {});
     }
     try {
@@ -147,12 +156,23 @@ class _DLNAPageState extends State<DLNAPage> {
             onTap: () async {
               if (isCurr) return;
               normalizeLegacyDlnaControlUrls(device);
-              _lastDevice?.pause();
+              _lastDevice?.pause().ignore();
               _lastDevice = device;
               _lastDeviceKey = key;
               setState(() {});
-              await device.setUrl(_url, title: _title ?? '');
-              await device.play();
+              try {
+                await device.setUrl(_url, title: _title ?? '');
+                await device.play();
+                DlnaLastDevice.save(device);
+              } catch (e) {
+                // Allow retrying, e.g. when a saved device's address is stale.
+                if (identical(_lastDevice, device)) {
+                  _lastDevice = null;
+                  _lastDeviceKey = null;
+                  if (mounted) setState(() {});
+                }
+                SmartDialog.showToast('投屏失败: $e');
+              }
             },
           );
         },
