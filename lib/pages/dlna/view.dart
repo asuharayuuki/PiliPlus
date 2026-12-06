@@ -34,6 +34,12 @@ class _DLNAPageState extends State<DLNAPage> {
   DLNADevice? _lastDevice;
   String? _lastDeviceKey;
 
+  /// Key of the remembered device shown in the list, if any.
+  String? _savedKey;
+
+  /// Keys found by SSDP discovery in the current search.
+  final Set<String> _foundKeys = {};
+
   @override
   void initState() {
     super.initState();
@@ -43,7 +49,25 @@ class _DLNAPageState extends State<DLNAPage> {
 
   void _addLastDevice() {
     final device = DlnaLastDevice.load();
+    _savedKey = device?.info.URLBase;
     if (device != null) _deviceList[device.info.URLBase] = device;
+  }
+
+  /// Deletes the remembered device. It stays in the list only if the
+  /// current search found it.
+  void _forgetSavedDevice() {
+    final key = _savedKey;
+    if (key == null) return;
+    DlnaLastDevice.clear();
+    _savedKey = null;
+    if (!_foundKeys.contains(key)) {
+      _deviceList.remove(key);
+      if (_lastDeviceKey == key) {
+        _lastDevice = null;
+        _lastDeviceKey = null;
+      }
+    }
+    if (mounted) setState(() {});
   }
 
   Future<void> _onSearch({bool isInit = false}) async {
@@ -54,6 +78,7 @@ class _DLNAPageState extends State<DLNAPage> {
     if (!isInit && mounted) {
       _lastDevice = null;
       _deviceList.clear();
+      _foundKeys.clear();
       _addLastDevice();
       setState(() {});
     }
@@ -71,6 +96,7 @@ class _DLNAPageState extends State<DLNAPage> {
       await for (final deviceList in deviceManager.devices.stream) {
         if (mounted) {
           _deviceList.addAll(deviceList);
+          _foundKeys.addAll(deviceList.keys);
           setState(() {});
         }
       }
@@ -147,12 +173,20 @@ class _DLNAPageState extends State<DLNAPage> {
           final key = keys[index];
           final device = _deviceList[key]!;
           final isCurr = key == _lastDeviceKey;
+          final isSaved = key == _savedKey;
           return ListTile(
             title: Text(
               device.info.friendlyName,
               style: isCurr ? TextStyle(color: colorScheme.primary) : null,
             ),
-            subtitle: Text(key),
+            subtitle: Text(isSaved ? '上次使用 · $key' : key),
+            trailing: isSaved
+                ? IconButton(
+                    tooltip: '忘记此设备',
+                    onPressed: _forgetSavedDevice,
+                    icon: const Icon(Icons.close),
+                  )
+                : null,
             onTap: () async {
               if (isCurr) return;
               normalizeLegacyDlnaControlUrls(device);
@@ -164,12 +198,27 @@ class _DLNAPageState extends State<DLNAPage> {
                 await device.setUrl(_url, title: _title ?? '');
                 await device.play();
                 DlnaLastDevice.save(device);
+                // The previously remembered device is replaced; drop it from
+                // the list unless the current search found it.
+                if (_savedKey case final old?
+                    when old != key && !_foundKeys.contains(old)) {
+                  _deviceList.remove(old);
+                }
+                _savedKey = key;
+                if (mounted) setState(() {});
               } catch (e) {
                 // Allow retrying, e.g. when a saved device's address is stale.
                 if (identical(_lastDevice, device)) {
                   _lastDevice = null;
                   _lastDeviceKey = null;
                   if (mounted) setState(() {});
+                }
+                // A remembered device that the search has not found is most
+                // likely stale (address changed or device gone): forget it.
+                if (key == _savedKey && !_foundKeys.contains(key)) {
+                  _forgetSavedDevice();
+                  SmartDialog.showToast('投屏失败，已忘记此设备: $e');
+                  return;
                 }
                 SmartDialog.showToast('投屏失败: $e');
               }

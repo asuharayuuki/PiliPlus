@@ -18,6 +18,9 @@ abstract final class DlnaLastDevice {
   static Future<void> save(DLNADevice device) =>
       GStorage.localCache.put(_key, encode(device));
 
+  /// Forgets the remembered renderer.
+  static Future<void> clear() => GStorage.localCache.delete(_key);
+
   static String encode(DLNADevice device) {
     final info = device.info;
     return jsonEncode({
