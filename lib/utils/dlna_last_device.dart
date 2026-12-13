@@ -4,12 +4,15 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:dlna_dart/dlna.dart';
 import 'package:dlna_dart/xmlParser.dart';
 
-/// Remembers the last DLNA renderer that accepted a cast, so the cast page can
-/// offer it right away instead of waiting for SSDP discovery.
+/// Remembers the DLNA renderer the user chose by long-pressing it on the cast
+/// page, so the page can offer it right away instead of waiting for SSDP
+/// discovery.
 ///
 /// The full [DeviceInfo] is stored, so restoring needs no network request.
-/// If the renderer's IP or port has changed, casting to it fails and the
-/// devices found by the normal search can be used instead.
+/// The entry changes only on the user's request: casting, successful or not,
+/// never saves or deletes it. If the renderer's IP or port has changed,
+/// casting to it fails and the devices found by the normal search can be
+/// used instead.
 abstract final class DlnaLastDevice {
   static const _key = 'dlnaLastDevice';
 

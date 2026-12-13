@@ -53,20 +53,38 @@ class _DLNAPageState extends State<DLNAPage> {
     if (device != null) _deviceList[device.info.URLBase] = device;
   }
 
-  /// Deletes the remembered device. It stays in the list only if the
-  /// current search found it.
+  /// Removes a device that is no longer remembered from the list, unless the
+  /// current search found it or it is the device being cast to.
+  void _dropIfNotFound(String key) {
+    if (!_foundKeys.contains(key) && key != _lastDeviceKey) {
+      _deviceList.remove(key);
+    }
+  }
+
+  /// Remembers [device], replacing the previously remembered one. Only the
+  /// user does this, by long-pressing a device; casting never changes it.
+  Future<void> _rememberDevice(String key, DLNADevice device) async {
+    normalizeLegacyDlnaControlUrls(device);
+    try {
+      await DlnaLastDevice.save(device);
+    } catch (e) {
+      SmartDialog.showToast('记住设备失败: $e');
+      return;
+    }
+    if (_savedKey case final old? when old != key) _dropIfNotFound(old);
+    _savedKey = key;
+    if (mounted) setState(() {});
+    SmartDialog.showToast('已记住此设备');
+  }
+
+  /// Deletes the remembered device. Only the user does this, with the
+  /// "忘记此设备" button; a failed cast never forgets it.
   void _forgetSavedDevice() {
     final key = _savedKey;
     if (key == null) return;
     DlnaLastDevice.clear();
     _savedKey = null;
-    if (!_foundKeys.contains(key)) {
-      _deviceList.remove(key);
-      if (_lastDeviceKey == key) {
-        _lastDevice = null;
-        _lastDeviceKey = null;
-      }
-    }
+    _dropIfNotFound(key);
     if (mounted) setState(() {});
   }
 
@@ -187,6 +205,7 @@ class _DLNAPageState extends State<DLNAPage> {
                     icon: const Icon(Icons.close),
                   )
                 : null,
+            onLongPress: () => _rememberDevice(key, device),
             onTap: () async {
               if (isCurr) return;
               normalizeLegacyDlnaControlUrls(device);
@@ -197,28 +216,13 @@ class _DLNAPageState extends State<DLNAPage> {
               try {
                 await device.setUrl(_url, title: _title ?? '');
                 await device.play();
-                DlnaLastDevice.save(device);
-                // The previously remembered device is replaced; drop it from
-                // the list unless the current search found it.
-                if (_savedKey case final old?
-                    when old != key && !_foundKeys.contains(old)) {
-                  _deviceList.remove(old);
-                }
-                _savedKey = key;
-                if (mounted) setState(() {});
               } catch (e) {
-                // Allow retrying, e.g. when a saved device's address is stale.
+                // Allow retrying. The remembered device is kept even when
+                // casting to it fails: only the user can forget it.
                 if (identical(_lastDevice, device)) {
                   _lastDevice = null;
                   _lastDeviceKey = null;
                   if (mounted) setState(() {});
-                }
-                // A remembered device that the search has not found is most
-                // likely stale (address changed or device gone): forget it.
-                if (key == _savedKey && !_foundKeys.contains(key)) {
-                  _forgetSavedDevice();
-                  SmartDialog.showToast('投屏失败，已忘记此设备: $e');
-                  return;
                 }
                 SmartDialog.showToast('投屏失败: $e');
               }
