@@ -69,6 +69,42 @@ void main() {
     );
   });
 
+  test('replacing a PCDN host also drops its custom port', () {
+    const path = '/upgcxcode/01/audio.m4s?os=mcdn&upsig=signature';
+    const expected = 'https://upos-sz-mirroralib.bilivideo.com$path';
+    for (final url in [
+      'https://abc.edge.mountaintoys.cn:4483$path',
+      'https://upos-sz-mirrorcoso1.bilivideo.com:4483$path',
+      'http://abc.edge.mountaintoys.cn:4483$path',
+    ]) {
+      expect(
+        VideoUtils.getCdnUrl([url], defaultCDNService: CDNService.alib),
+        expected,
+      );
+    }
+    expect(
+      VideoUtils.getCdnUrl([
+        'https://abc.edge.mountaintoys.cn:4483$path',
+      ], defaultCDNService: CDNService.backupUrl),
+      'https://${CDNService.ali.host}$path',
+    );
+  });
+
+  test('replacing a mirror host always uses https on the default port', () {
+    const path = '/upgcxcode/01/video.m4s?os=cosbv&upsig=signature';
+    for (final origin in [
+      'http://upos-sz-mirrorcos.bilivideo.com',
+      'https://upos-sz-mirrorcos.bilivideo.com',
+    ]) {
+      expect(
+        VideoUtils.getCdnUrl([
+          '$origin$path',
+        ], defaultCDNService: CDNService.alib),
+        'https://upos-sz-mirroralib.bilivideo.com$path',
+      );
+    }
+  });
+
   test('Akamai hostname must match exactly', () {
     const lookalike =
         'https://upos-hz-mirrorakam.akamaized.net.example.com/video.m4s';
