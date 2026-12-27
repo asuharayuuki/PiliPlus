@@ -42,8 +42,9 @@ void main() {
 
     normalizeLegacyDlnaControlUrls(restored);
 
+    // Requests go to the parsed URL, which drops the `./` path segment.
     expect(
-      restored.controlURL('AVTransport'),
+      Uri.parse(restored.controlURL('AVTransport')).toString(),
       'http://192.0.2.1:49152/_urn:schemas-upnp-org:service:AVTransport_control',
     );
   });
