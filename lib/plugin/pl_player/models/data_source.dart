@@ -6,17 +6,21 @@ sealed class DataSource {
   final String videoSource;
   final String? audioSource;
 
-  DataSource({
-    required this.videoSource,
-    required this.audioSource,
-  });
+  DataSource({required this.videoSource, required this.audioSource});
 }
 
 class NetworkSource extends DataSource {
   NetworkSource({
     required super.videoSource,
     required super.audioSource,
+    this.videoMirrors = const [],
+    this.audioMirrors = const [],
+    this.unlockQuality = false,
   });
+
+  final Iterable<String> videoMirrors;
+  final Iterable<String> audioMirrors;
+  final bool unlockQuality;
 }
 
 class FileSource extends DataSource {

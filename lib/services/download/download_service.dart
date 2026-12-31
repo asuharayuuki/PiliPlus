@@ -214,10 +214,7 @@ class DownloadService extends GetxService {
       return;
     }
     final currentTime = DateTime.now().millisecondsSinceEpoch;
-    final source = SourceInfo(
-      avId: episode.aid!,
-      cid: cid,
-    );
+    final source = SourceInfo(avId: episode.aid!, cid: cid);
     final ep = EpInfo(
       avId: source.avId,
       page: index,
@@ -383,17 +380,14 @@ class DownloadService extends GetxService {
     return true;
   }
 
-  Future<bool> _downloadCover({
-    required BiliDownloadEntryInfo entry,
-  }) async {
+  Future<bool> _downloadCover({required BiliDownloadEntryInfo entry}) async {
     try {
       final filePath = path.join(entry.entryDirPath, PathUtils.coverName);
       if (File(filePath).existsSync()) {
         return true;
       }
-      final file = (await CacheManager.manager.getFileFromCache(
-        entry.cover,
-      ))?.file;
+      final file = (await CacheManager.manager.getFileFromCache(entry.cover))
+          ?.file;
       if (file != null) {
         await file.copy(filePath);
       } else {
@@ -472,10 +466,7 @@ class DownloadService extends GetxService {
     try {
       final pageData = entry.pageData;
       if (pageData == null) return true;
-      final res = await VideoHttp.playInfo(
-        bvid: entry.bvid,
-        cid: pageData.cid,
-      );
+      final res = await VideoHttp.playInfo(bvid: entry.bvid, cid: pageData.cid);
       if (res case Success(:final response)) {
         bool needsUpdate = false;
 
@@ -489,10 +480,7 @@ class DownloadService extends GetxService {
             response.subtitle?.subtitles ??
             (!Accounts.main.isLogin
                 ? DmGrpc.dmViewToSubtitle(
-                    (await DmGrpc.dmView(
-                      entry.avid,
-                      pageData.cid,
-                    )).dataOrNull,
+                    (await DmGrpc.dmView(entry.avid, pageData.cid)).dataOrNull,
                   )
                 : null);
 
@@ -624,20 +612,28 @@ class DownloadService extends GetxService {
       final noSegmentBefore = entry.segments == null;
       final noVolumeBefore = entry.volume == null;
 
-      final qaBefore = entry.preferedVideoQuality;
+      // 实际下载画质由 typeTag/videoQuality 记录；preferedVideoQuality 保持用户请求值，
+      // 解锁流首次合并失败回退低画质后，重试仍能按用户原始画质重新合并/选轨。
+      final prevTypeTag = entry.typeTag;
       final mediaFileInfo = await DownloadHttp.getVideoUrl(
         entry: entry,
         ep: entry.ep,
         source: entry.source,
         pageData: entry.pageData,
       );
-      if (qaBefore != entry.preferedVideoQuality) waitDownloadQueue.refresh();
+      if (prevTypeTag != entry.typeTag) waitDownloadQueue.refresh();
 
       // pgc segments, volume
       if ((noSegmentBefore && entry.segments != null) ||
           (noVolumeBefore && entry.volume != null)) {
         await _updateBiliDownloadEntryJson(entry);
       }
+
+      // 每个 entry 目录只保留本次实际画质（typeTag）的子目录：其它纯数字命名的画质目录
+      // 都是回退/旧版本残留的分片（如上次回退到 80 留下的 80/），清掉避免占用空间，
+      // 也保证换回高画质时从干净目录开始，不会把旧画质分片当成本次画质的续传数据。
+      // 当前画质目录不动，同一画质内仍可正常断点续传。
+      await cleanStaleQualityDirs(entry.entryDirPath, entry.typeTag);
 
       final videoDir = Directory(path.join(entry.entryDirPath, entry.typeTag));
       if (!videoDir.existsSync()) {
@@ -663,6 +659,7 @@ class DownloadService extends GetxService {
             path: path.join(videoDir.path, PathUtils.videoNameType1),
             onReceiveProgress: _onReceive,
             onDone: _onDone,
+            headers: mediaFileInfo.httpHeader,
           );
           break;
         case Type2 mediaFileInfo:
@@ -671,6 +668,7 @@ class DownloadService extends GetxService {
             path: path.join(videoDir.path, PathUtils.videoNameType2),
             onReceiveProgress: _onReceive,
             onDone: _onDone,
+            headers: mediaFileInfo.videoHttpHeader,
           );
           final audio = mediaFileInfo.audio;
           if (audio != null && audio.isNotEmpty) {
@@ -679,6 +677,7 @@ class DownloadService extends GetxService {
               path: path.join(videoDir.path, PathUtils.audioNameType2),
               onReceiveProgress: null,
               onDone: _onAudioDone,
+              headers: mediaFileInfo.audioHttpHeader,
             );
           }
           late final first = mediaFileInfo.video.first;
@@ -706,9 +705,38 @@ class DownloadService extends GetxService {
     return entryJsonFile.writeAsString(jsonEncode(entry.toJson()));
   }
 
+  /// 清理 [entryDirPath] 下除 [currentTypeTag] 外的其它纯数字命名画质子目录。
+  /// 只处理纯数字目录（画质码，如 80/116/125），不会碰 subtitles/、entry.json 等；
+  /// 当前画质目录保留，保证同一画质内续传。返回被删除的目录名。
+  static Future<List<String>> cleanStaleQualityDirs(
+    String entryDirPath,
+    String? currentTypeTag,
+  ) async {
+    final deleted = <String>[];
+    final dir = Directory(entryDirPath);
+    if (!dir.existsSync()) return deleted;
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! Directory) continue;
+      final name = path.basename(entity.path);
+      if (name == currentTypeTag || !isQualityDirName(name)) continue;
+      try {
+        await entity.delete(recursive: true);
+        deleted.add(name);
+      } catch (_) {}
+    }
+    return deleted;
+  }
+
+  /// 画质目录名为纯数字画质码（如 80、116、125）。
+  static bool isQualityDirName(String name) {
+    if (name.isEmpty) return false;
+    final code = int.tryParse(name);
+    return code != null && code >= 0 && code.toString() == name;
+  }
+
   void _onReceive(int progress, int total) {
     if (curDownload.value case final entry?) {
-      if (progress == 0 && total != 0) {
+      if (total != 0 && (progress == 0 || total > entry.totalBytes)) {
         _updateBiliDownloadEntryJson(entry..totalBytes = total);
       }
       entry
@@ -795,10 +823,7 @@ class DownloadService extends GetxService {
       waitDownloadQueue.remove(entry);
     }
     if (curDownload.value?.cid == entry.cid) {
-      await cancelDownload(
-        isDelete: true,
-        downloadNext: downloadNext,
-      );
+      await cancelDownload(isDelete: true, downloadNext: downloadNext);
     }
     final downloadDir = Directory(entry.pageDirPath);
     if (downloadDir.existsSync()) {

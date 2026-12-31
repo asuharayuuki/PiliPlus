@@ -73,6 +73,13 @@ List<SettingsModel> get extraSettings => [
       onTap: (context) => Get.toNamed('/sponsorBlock'),
     ),
   ),
+  SwitchModel(
+    title: '解锁会员画质 (HDR/60帧/4K)',
+    subtitle: '登录非大会员账号下通过官方试看接口获取完整高画质流（依赖画质试看功能）',
+    leading: const Icon(Icons.high_quality),
+    setKey: SettingBoxKey.enableUnlockQuality,
+    defaultVal: true,
+  ),
   PopupModel<SkipType>(
     title: '番剧片头/片尾跳过类型',
     leading: const Icon(MdiIcons.debugStepOver),

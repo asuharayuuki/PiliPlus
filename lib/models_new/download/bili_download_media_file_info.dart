@@ -185,12 +185,19 @@ class Type2 extends BiliDownloadMediaInfo {
   final String? userAgent;
   final String? referer;
 
+  /// 视频轨与音轨各自独立的下载请求头（解锁流与普通 HTTP 流的 UA/Referer 要求不同）。
+  /// 为 null 时回退到 [httpHeader]（兼容旧版 index.json）。
+  final Map<String, String>? videoHeaders;
+  final Map<String, String>? audioHeaders;
+
   Type2({
     this.duration = 0,
     required this.video,
     this.audio,
     this.userAgent,
     this.referer,
+    this.videoHeaders,
+    this.audioHeaders,
   });
 
   @override
@@ -198,6 +205,10 @@ class Type2 extends BiliDownloadMediaInfo {
     if (referer?.isNotEmpty ?? false) 'referer': referer!,
     if (userAgent?.isNotEmpty ?? false) 'user-agent': userAgent!,
   };
+
+  Map<String, String> get videoHttpHeader => videoHeaders ?? httpHeader;
+
+  Map<String, String> get audioHttpHeader => audioHeaders ?? httpHeader;
 
   factory Type2.fromJson(Map<String, dynamic> json) => Type2(
     duration: json['duration'] as int,
@@ -209,16 +220,27 @@ class Type2 extends BiliDownloadMediaInfo {
         .toList(),
     userAgent: json['user_agent'] as String?,
     referer: json['referer'] as String?,
+    videoHeaders: _headersFromJson(json['video_headers']),
+    audioHeaders: _headersFromJson(json['audio_headers']),
   );
 
   @override
   Map<String, dynamic> toJson() => <String, dynamic>{
     'duration': duration,
     'video': video.map((e) => e.toJson()).toList(),
-    'audio': ?audio?.map((e) => e.toJson()).toList(),
-    'user_agent': ?userAgent,
-    'referer': ?referer,
+    if (audio != null) 'audio': audio!.map((e) => e.toJson()).toList(),
+    if (userAgent != null) 'user_agent': userAgent,
+    if (referer != null) 'referer': referer,
+    if (videoHeaders != null) 'video_headers': videoHeaders,
+    if (audioHeaders != null) 'audio_headers': audioHeaders,
   };
+}
+
+Map<String, String>? _headersFromJson(dynamic value) {
+  if (value is Map) {
+    return value.map((k, v) => MapEntry(k.toString(), v.toString()));
+  }
+  return null;
 }
 
 class Type2File {
@@ -284,9 +306,7 @@ class Type2File {
 class None extends BiliDownloadMediaInfo {
   final String message;
 
-  const None({
-    required this.message,
-  });
+  const None({required this.message});
 
   @override
   Map<String, dynamic> toJson() {

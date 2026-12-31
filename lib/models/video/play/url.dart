@@ -39,6 +39,9 @@ class PlayUrlModel {
   String? seekType;
   Dash? dash;
   List<Durl>? durl;
+
+  /// 解锁合并时备份的原 HTTP 音轨（key 为音轨 id），用于切回非解锁视频时同源播放
+  Map<int, List<AudioItem>>? httpAudioBackups;
   List<FormatItem>? supportFormats;
   Volume? volume;
 
@@ -134,10 +137,7 @@ class PlayUrlModel {
 }
 
 class Language {
-  Language({
-    this.support,
-    this.items,
-  });
+  Language({this.support, this.items});
 
   bool? support;
   List<LanguageItem>? items;
@@ -159,11 +159,7 @@ int _sort(LanguageItem a, LanguageItem b) {
 }
 
 class LanguageItem {
-  LanguageItem({
-    this.lang,
-    this.title,
-    this.subtitleLang,
-  });
+  LanguageItem({this.lang, this.title, this.subtitleLang});
 
   String? lang;
   String? title;
@@ -179,12 +175,7 @@ class LanguageItem {
 }
 
 class Dash {
-  Dash({
-    this.duration,
-    this.minBufferTime,
-    this.video,
-    this.audio,
-  });
+  Dash({this.duration, this.minBufferTime, this.video, this.audio});
 
   int? duration;
   double? minBufferTime;
@@ -261,6 +252,9 @@ abstract class BaseItem {
   Map? segmentBase;
   int? codecid;
 
+  /// 是否来自 PlayViewUnite 解锁接口（决定 CDN 鉴权所需的 UA/Referer）
+  bool isUnlockStream = false;
+
   BaseItem({
     required this.id,
     this.baseUrl,
@@ -275,6 +269,7 @@ abstract class BaseItem {
     this.startWithSap,
     this.segmentBase,
     this.codecid,
+    this.isUnlockStream = false,
   });
 
   BaseItem.fromJson(Map<String, dynamic> json) {
@@ -317,6 +312,7 @@ class VideoItem extends BaseItem {
     super.startWithSap,
     super.segmentBase,
     super.codecid,
+    super.isUnlockStream,
     required this.quality,
   });
 
@@ -328,6 +324,18 @@ class VideoItem extends BaseItem {
 
 class AudioItem extends BaseItem {
   late String quality;
+
+  AudioItem({
+    required super.id,
+    super.baseUrl,
+    super.backupUrl,
+    super.bandWidth,
+    super.mimeType,
+    super.codecs,
+    super.codecid,
+    super.isUnlockStream,
+    String? quality,
+  }) : quality = quality ?? AudioQuality.fromCode(id).desc;
 
   AudioItem.fromJson(Map<String, dynamic> json) : super.fromJson(json) {
     quality = AudioQuality.fromCode(json['id']).desc;

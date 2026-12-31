@@ -49,9 +49,12 @@ import 'package:PiliPlus/pages/video/post_panel/view.dart';
 import 'package:PiliPlus/pages/video/send_danmaku/view.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
+import 'package:PiliPlus/utils/player_recovery_helper.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/quality_unlock_service.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
@@ -120,6 +123,17 @@ class VideoDetailController extends GetxController
 
   /// 播放器配置 画质 音质 解码格式
   final Rxn<VideoQuality> currentVideoQa = Rxn<VideoQuality>();
+
+  /// 用户手动选择/首次起播的原目标画质：L3 降级只改 currentVideoQa，不覆盖 desiredQn。
+  int? desiredQn;
+  int _repairGen = 0;
+  Timer? _repairTimer;
+  Completer<void>? _repairCompleter;
+  bool _repairing = false;
+  int _repairRound = 0;
+  int _l3FallbackCount = 0;
+  bool _l3FallbackToastShown = false;
+  final Set<int> _repairFailedQns = <int>{};
   AudioQuality? currentAudioQa;
   late VideoDecodeFormatType currentDecodeFormats;
 
@@ -138,6 +152,7 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+  Iterable<String> _audioMirrors = const [];
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -330,8 +345,10 @@ class VideoDetailController extends GetxController
     // volume
     volume = entry.volume;
     firstVideo = VideoItem(
-      id: entry.preferedVideoQuality,
-      quality: VideoQuality.fromCode(entry.preferedVideoQuality),
+      id: entry.videoQuality ?? entry.preferedVideoQuality,
+      quality: VideoQuality.fromCode(
+        entry.videoQuality ?? entry.preferedVideoQuality,
+      ),
       width: entry.ep?.width ?? entry.pageData?.width ?? 1,
       height: entry.ep?.height ?? entry.pageData?.height ?? 1,
     );
@@ -550,10 +567,7 @@ class VideoDetailController extends GetxController
       alignment: Alignment.centerLeft,
       child: SlideTransition(
         position: animation.drive(
-          Tween<Offset>(
-            begin: const Offset(-1.0, 0.0),
-            end: Offset.zero,
-          ),
+          Tween<Offset>(begin: const Offset(-1.0, 0.0), end: Offset.zero),
         ),
         child: Padding(
           padding: const EdgeInsets.only(top: 5),
@@ -673,9 +687,29 @@ class VideoDetailController extends GetxController
   }
 
   /// 更新画质、音质
+  void _cancelRepairTimer() {
+    _repairTimer?.cancel();
+    _repairTimer = null;
+    final c = _repairCompleter;
+    _repairCompleter = null;
+    if (c != null && !c.isCompleted) c.complete();
+  }
+
+  void _invalidateRepair() {
+    _repairGen++;
+    _cancelRepairTimer();
+    _repairing = false;
+    _repairRound = 0;
+    _l3FallbackCount = 0;
+    _l3FallbackToastShown = false;
+    _repairFailedQns.clear();
+  }
+
   void updatePlayer() {
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
+    desiredQn = currentVideoQa.code;
+    _invalidateRepair();
     _autoPlay.value = true;
     playedTime = plPlayerController.videoPlayerController?.state.position;
     plPlayerController
@@ -685,16 +719,259 @@ class VideoDetailController extends GetxController
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
     videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
-    /// 根据currentAudioQa 重新设置audioUrl
+    /// 根据currentAudioQa 重新设置audioUrl；非解锁视频搭配原 HTTP 同源音轨
     if (currentAudioQa != null) {
-      final firstAudio = data.dash!.audio!.firstWhere(
-        (i) => i.id == currentAudioQa!.code,
-        orElse: () => data.dash!.audio!.first,
-      );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      final audioList = _audioListFor(firstVideo.isUnlockStream);
+      if (audioList != null && audioList.isNotEmpty) {
+        final firstAudio = audioList.firstWhere(
+          (i) => i.id == currentAudioQa!.code,
+          orElse: () => audioList.first,
+        );
+        _audioMirrors = firstAudio.playUrls;
+        audioUrl = VideoUtils.getCdnUrl(_audioMirrors, isAudio: true);
+      } else {
+        _audioMirrors = const [];
+        audioUrl = null;
+      }
     }
 
     playerInit();
+  }
+
+  VideoItem _bestFrom(List<VideoItem> candidates) {
+    final codes = currentDecodeFormats.codes;
+    for (final c in candidates) {
+      final codecs = c.codecs ?? '';
+      if (codecs.isNotEmpty && codes.any(codecs.startsWith)) return c;
+    }
+    return candidates.first;
+  }
+
+  void _handleStreamHealthy() {
+    _cancelRepairTimer();
+    _repairRound = 0;
+    _repairing = false;
+    _l3FallbackCount = 0;
+    _l3FallbackToastShown = false;
+    _repairFailedQns.clear();
+    desiredQn ??= currentVideoQa.value?.code;
+  }
+
+  Future<void> _handleStreamExhausted(Duration position, String error) async {
+    if (isClosed || isFileSource || _repairing) return;
+    _cancelRepairTimer();
+    _repairFailedQns.add(currentVideoQa.value?.code ?? -1);
+
+    // P0-2 硬轮次上限：健康恢复之前累计 L2 已达上限则直接进 L3，绝不无限从 round 0 重来
+    if (!PlayerRecoveryHelper.canRunL2Round(_repairRound)) {
+      await _tryL3Fallback(position);
+      return;
+    }
+
+    final gen = ++_repairGen;
+    _repairing = true;
+    try {
+      var localAttempt = 0;
+      while (PlayerRecoveryHelper.canRunL2Round(_repairRound)) {
+        if (gen != _repairGen || isClosed) return;
+        _repairRound++;
+        final delaySec = PlayerRecoveryHelper.l2DelaySecondsForLocalAttempt(
+          localAttempt,
+          is412: error.contains('412'),
+        );
+        localAttempt++;
+        if (delaySec > 0) {
+          final done = Completer<void>();
+          _repairCompleter = done;
+          _repairTimer = Timer(Duration(seconds: delaySec), () {
+            if (identical(_repairCompleter, done)) {
+              _repairCompleter = null;
+            }
+            _repairTimer = null;
+            if (!done.isCompleted) done.complete();
+          });
+          await done.future;
+          // 取消定时器也会唤醒此处，随后 gen 不一致安全退出
+          if (gen != _repairGen || isClosed) return;
+        }
+        final ok = await _repairOriginalQuality(
+          position,
+          gen: gen,
+          forceRefreshKey: _repairRound >= 2,
+        );
+        if (gen != _repairGen || isClosed) return;
+        if (ok) {
+          // _repairRound 保持到 onStreamHealthy 再清零，避免未恢复就无限重开
+          _repairing = false;
+          return;
+        }
+      }
+      if (gen != _repairGen || isClosed) return;
+      _repairing = false;
+      await _tryL3Fallback(position);
+    } catch (_) {
+      if (gen == _repairGen) _repairing = false;
+    }
+  }
+
+  Future<bool> _repairOriginalQuality(
+    Duration position, {
+    required int gen,
+    required bool forceRefreshKey,
+  }) async {
+    final targetQn = desiredQn ?? currentVideoQa.value?.code;
+    if (targetQn == null) return false;
+    final videos = data.dash?.video ?? const <VideoItem>[];
+    final qnItems = videos.where((v) => v.id == targetQn).toList();
+    final isUnlockTarget =
+        (currentVideoQa.value?.code == targetQn && firstVideo.isUnlockStream) ||
+        (qnItems.isNotEmpty && qnItems.every((v) => v.isUnlockStream));
+
+    if (isUnlockTarget) {
+      if (!QualityUnlockService.canTryUnlock) return false;
+      // 快照合并前 baseUrl；在隔离副本上 merge，避免过期请求原地污染共享 data
+      final oldUrls = <String>{
+        for (final v in qnItems)
+          if (v.isUnlockStream && (v.baseUrl?.isNotEmpty ?? false)) v.baseUrl!,
+      };
+      final scratch = PlayerRecoveryHelper.cloneForMerge(data);
+      final merged = await QualityUnlockService.mergeUnlockedStreams(
+        scratch,
+        aid: aid,
+        bvid: bvid,
+        cid: cid.value,
+        qn: targetQn,
+        forceRefreshKey: forceRefreshKey,
+      );
+      if (gen != _repairGen || isClosed) return false;
+      if (!merged) return false;
+      final unlockVideos = (scratch.dash?.video ?? const <VideoItem>[])
+          .where(
+            (v) =>
+                v.id == targetQn &&
+                v.isUnlockStream &&
+                (v.baseUrl?.isNotEmpty ?? false),
+          )
+          .toList();
+      final unlockAudios = (scratch.dash?.audio ?? const <AudioItem>[])
+          .where((a) => a.isUnlockStream)
+          .toList();
+      if (unlockVideos.isEmpty || unlockAudios.isEmpty) return false;
+      final newUrls = <String>{for (final v in unlockVideos) v.baseUrl!};
+      // 第 1 轮 merged==true 允许 URL 未变（同秒缓存）；第 2/3 轮要求新 URL/新节点签名
+      if (_repairRound >= 2 &&
+          PlayerRecoveryHelper.sameStringSet(newUrls, oldUrls)) {
+        return false;
+      }
+      // gen 校验通过后同步写回副本
+      PlayerRecoveryHelper.commitUnlockCopy(data, scratch);
+      await _reopenWithVideo(_bestFrom(unlockVideos), position);
+      return true;
+    }
+
+    final result = await _getVideoUrl(targetQn);
+    if (gen != _repairGen || isClosed) return false;
+    if (result case Success(:final response)) {
+      // mergeHttpTargetQuality 内部无 await，确认有 targetQn 后同步原子写回，无目标档时零污染
+      final merged = PlayerRecoveryHelper.mergeHttpTargetQuality(
+        data,
+        response,
+        targetQn: targetQn,
+      );
+      if (!merged) return false;
+      final candidates = (data.dash?.video ?? const <VideoItem>[])
+          .where((v) => v.id == targetQn && !v.isUnlockStream)
+          .toList();
+      if (candidates.isEmpty) return false;
+      await _reopenWithVideo(_bestFrom(candidates), position);
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _reopenWithVideo(VideoItem video, Duration position) async {
+    firstVideo = video;
+    currentVideoQa.value = video.quality;
+    currentDecodeFormats = VideoDecodeFormatType.fromString(
+      video.codecs ?? 'avc1',
+    );
+    _setVideoHeight();
+    videoUrl = VideoUtils.getCdnUrl(video.playUrls);
+    final audioList = _audioListFor(video.isUnlockStream);
+    if (audioList != null && audioList.isNotEmpty) {
+      final audioQa = currentAudioQa;
+      final firstAudio = audioQa != null
+          ? audioList.firstWhere(
+              (i) => i.id == audioQa.code,
+              orElse: () => audioList.first,
+            )
+          : audioList.first;
+      currentAudioQa = AudioQuality.fromCode(firstAudio.id);
+      _audioMirrors = firstAudio.playUrls;
+      audioUrl = VideoUtils.getCdnUrl(_audioMirrors, isAudio: true);
+    } else {
+      _audioMirrors = const [];
+      audioUrl = null;
+    }
+    playedTime = position;
+    defaultST = position;
+    _autoPlay.value = true;
+    plPlayerController
+      ..isBuffering.value = false
+      ..buffered.value = 0;
+    await playerInit();
+  }
+
+  Future<void> _tryL3Fallback(Duration position) async {
+    if (isClosed || isFileSource) return;
+    final qn = desiredQn ?? currentVideoQa.value?.code ?? 0;
+    final videos = data.dash?.video ?? const <VideoItem>[];
+    _repairFailedQns.add(qn);
+    final nonUnlockIds =
+        videos
+            .where(
+              (v) =>
+                  !v.isUnlockStream &&
+                  v.id != qn &&
+                  !_repairFailedQns.contains(v.id) &&
+                  (v.baseUrl?.isNotEmpty ?? false),
+            )
+            .map((v) => v.id)
+            .toSet()
+            .toList()
+          ..sort();
+    final lower = nonUnlockIds.where((id) => id < qn).toList()..sort();
+    final higher = nonUnlockIds.where((id) => id > qn).toList()..sort();
+    final ordered = <int>[...lower.reversed, ...higher];
+    if (_l3FallbackCount >= 2 || ordered.isEmpty || videos.isEmpty) {
+      plPlayerController
+        ..isBuffering.value = false
+        ..dataStatus.value = DataStatus.error;
+      SmartDialog.showToast('原画质线路暂不可用，请稍后重试或手动切换画质');
+      return;
+    }
+    final nextQn = ordered.first;
+    final candidates = videos
+        .where((v) => v.id == nextQn && !v.isUnlockStream)
+        .toList();
+    if (candidates.isEmpty) {
+      plPlayerController
+        ..isBuffering.value = false
+        ..dataStatus.value = DataStatus.error;
+      SmartDialog.showToast('原画质线路暂不可用，请稍后重试或手动切换画质');
+      return;
+    }
+    _repairGen++;
+    _cancelRepairTimer();
+    _l3FallbackCount++;
+    final chosen = _bestFrom(candidates);
+    // desiredQn 保持用户原选择不变；currentVideoQa 仅反映当前实际播放档位
+    await _reopenWithVideo(chosen, position);
+    if (isClosed) return;
+    if (!_l3FallbackToastShown) {
+      SmartDialog.showToast('原画质线路暂不可用，已切换至 ${chosen.quality.desc}');
+      _l3FallbackToastShown = true;
+    }
   }
 
   Future<void>? initPlayerIfNeeded(bool autoFullScreenFlag) {
@@ -720,7 +997,15 @@ class VideoDetailController extends GetxController
     await plPlayerController.setDataSource(
       isFileSource
           ? FileSource.fromEntry(entry)
-          : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl),
+          : NetworkSource(
+              videoSource: videoUrl!,
+              audioSource: audioUrl,
+              videoMirrors: firstVideo.playUrls,
+              audioMirrors: audioUrl?.isNotEmpty == true
+                  ? _audioMirrors
+                  : const [],
+              unlockQuality: !isFileSource && firstVideo.isUnlockStream,
+            ),
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -734,6 +1019,8 @@ class VideoDetailController extends GetxController
       seasonId: isUgc ? null : seasonId,
       pgcType: isUgc ? null : pgcType,
       videoType: videoType,
+      onStreamExhausted: isFileSource ? null : _handleStreamExhausted,
+      onStreamHealthy: isFileSource ? null : _handleStreamHealthy,
       onInit: () {
         videoState.value = true;
         setSubtitle(vttSubtitlesIndex.value);
@@ -792,6 +1079,22 @@ class VideoDetailController extends GetxController
     );
   }
 
+  /// 解锁流使用 PlayViewUnite 同源音轨（粉版 UA + 空 Referer），
+  /// 普通 HTTP 流使用备份的原 HTTP 音轨（PC UA + bilibili Referer），确保音画鉴权一致。
+  List<AudioItem>? _audioListFor(bool isUnlockVideo) {
+    if (isUnlockVideo) {
+      final unlockAudio =
+          data.dash?.audio?.where((a) => a.isUnlockStream).toList() ??
+          const <AudioItem>[];
+      return unlockAudio.isNotEmpty ? unlockAudio : data.dash?.audio;
+    }
+    final backups = data.httpAudioBackups;
+    if (backups == null) return data.dash?.audio;
+    final all = <AudioItem>[for (final list in backups.values) ...list]
+      ..sort((a, b) => b.id.compareTo(a.id));
+    return all;
+  }
+
   Future<void> _supplementVideoQualities() async {
     final quality = data.missingVideoQualityBelowHighest;
     if (quality == -1) return;
@@ -812,6 +1115,7 @@ class VideoDetailController extends GetxController
     if (isFileSource) {
       return initPlayerIfNeeded(autoFullScreenFlag);
     }
+    _invalidateRepair();
     if (isQuerying) {
       return;
     }
@@ -846,7 +1150,22 @@ class VideoDetailController extends GetxController
 
     if (result case Success(:final response)) {
       data = response;
-      if (data.dash != null) await _supplementVideoQualities();
+      if (data.dash != null) {
+        if (Pref.enableUnlockQuality &&
+            QualityUnlockService.canTryUnlock &&
+            !isFileSource) {
+          try {
+            await QualityUnlockService.mergeUnlockedStreams(
+              data,
+              aid: aid,
+              bvid: bvid,
+              cid: cid.value,
+              preferredQn: plPlayerController.cacheVideoQa,
+            );
+          } catch (_) {}
+        }
+        await _supplementVideoQualities();
+      }
 
       languages.value = data.language?.items;
       currLang.value = data.curLanguage;
@@ -907,6 +1226,7 @@ class VideoDetailController extends GetxController
           _setVideoHeight();
           currentDecodeFormats = VideoDecodeFormatType.AVC;
           currentVideoQa.value = videoQuality;
+          desiredQn ??= plPlayerController.cacheVideoQa ?? videoQuality.code;
           await initPlayerIfNeeded(autoFullScreenFlag);
           return;
         } else {
@@ -945,17 +1265,19 @@ class VideoDetailController extends GetxController
       firstVideo = targetVideo;
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
+      desiredQn ??= plPlayerController.cacheVideoQa ?? targetQuality;
       _setVideoHeight();
       videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
 
       AudioItem? firstAudio;
-      final audioList = dash.audio;
+      final audioList = _audioListFor(firstVideo.isUnlockStream);
       if (audioList != null && audioList.isNotEmpty) {
         firstAudio = VideoUtils.findTargetAudio(
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        _audioMirrors = firstAudio.playUrls;
+        audioUrl = VideoUtils.getCdnUrl(_audioMirrors, isAudio: true);
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
@@ -1239,6 +1561,8 @@ class VideoDetailController extends GetxController
 
   @override
   void onClose() {
+    _invalidateRepair();
+    desiredQn = null;
     cid.close();
     if (isFileSource) {
       cacheLocalProgress();
@@ -1256,6 +1580,8 @@ class VideoDetailController extends GetxController
   }
 
   void onReset({bool isStein = false}) {
+    _invalidateRepair();
+    desiredQn = null;
     if (isFileSource) {
       cacheLocalProgress();
     }
@@ -1264,6 +1590,7 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    _audioMirrors = const [];
 
     // danmaku
     savedDanmaku = null;
@@ -1588,25 +1915,21 @@ class VideoDetailController extends GetxController
       String? title;
       try {
         if (isUgc) {
-          title = Get.find<UgcIntroController>(
-            tag: heroTag,
-          ).videoDetail.value.title;
+          title = Get.find<UgcIntroController>(tag: heroTag)
+              .videoDetail
+              .value
+              .title;
         } else {
-          title = Get.find<PgcIntroController>(
-            tag: heroTag,
-          ).videoDetail.value.title;
+          title = Get.find<PgcIntroController>(tag: heroTag)
+              .videoDetail
+              .value
+              .title;
         }
       } catch (_) {}
       if (kDebugMode) {
         debugPrint(title);
       }
-      Get.toNamed(
-        '/dlna',
-        parameters: {
-          'url': url,
-          'title': ?title,
-        },
-      );
+      Get.toNamed('/dlna', parameters: {'url': url, 'title': ?title});
     } else {
       res.toast();
     }
